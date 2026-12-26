@@ -11,6 +11,13 @@ else
   sudo_command=(sudo -n)
 fi
 
+# Without swap, a job that runs out of memory can hang the whole VM.
+"${sudo_command[@]}" fallocate -l 4G /swapfile
+"${sudo_command[@]}" chmod 600 /swapfile
+"${sudo_command[@]}" mkswap /swapfile
+"${sudo_command[@]}" swapon /swapfile
+echo '/swapfile none swap sw 0 0' | "${sudo_command[@]}" tee -a /etc/fstab >/dev/null
+
 export DEBIAN_FRONTEND=noninteractive
 
 "${sudo_command[@]}" apt-get update
