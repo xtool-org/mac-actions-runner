@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,12 +26,14 @@ func main() {
 		err = run(ctx)
 	case len(os.Args) == 2 && os.Args[1] == "setup":
 		err = setup(ctx)
+	case len(os.Args) == 2 && os.Args[1] == "rebuild":
+		err = rebuild(ctx)
 	case len(os.Args) == 2 && os.Args[1] == "register":
 		err = registerLaunchAgent(ctx)
 	case len(os.Args) == 2 && os.Args[1] == "unregister":
 		err = unregisterLaunchAgent(ctx)
 	default:
-		fmt.Fprintf(os.Stderr, "usage: %s [setup|register|unregister]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "usage: %s [setup|rebuild|register|unregister]\n", os.Args[0])
 		os.Exit(2)
 	}
 	if err != nil {
@@ -49,7 +52,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer lock.Close()
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := newLogger()
 	privateKey, err := os.ReadFile(cfg.AppPrivateKeyFile)
 	if err != nil {
 		return fmt.Errorf("read GitHub App private key: %w", err)
@@ -57,6 +60,11 @@ func run(ctx context.Context) error {
 	if err := prepareBaseImage(ctx, cfg, logger.WithGroup("image")); err != nil {
 		return fmt.Errorf("prepare base image: %w", err)
 	}
+	// Deferred first so that it runs last: cleaning up an interrupted refresh
+	// mustn't delay the rest of the shutdown.
+	var refresh sync.WaitGroup
+	defer refresh.Wait()
+
 	installationID, err := discoverInstallationID(ctx, cfg, privateKey)
 	if err != nil {
 		return err
@@ -136,6 +144,12 @@ func run(ctx context.Context) error {
 		scaler.shutdown(cleanupCtx)
 	}()
 
+	refreshCtx, stopRefresh := context.WithCancel(ctx)
+	defer stopRefresh()
+	refresh.Go(func() {
+		refreshBaseImagePeriodically(refreshCtx, cfg, logger.WithGroup("image"))
+	})
+
 	scaleSetListener, err := listener.New(sessionClient, listener.Config{
 		ScaleSetID: scaleSet.ID,
 		MaxRunners: cfg.MaxRunners,
@@ -154,6 +168,18 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("scale-set listener: %w", err)
 	}
 	return nil
+}
+
+func rebuild(ctx context.Context) error {
+	cfg, err := loadConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("configuration: %w", err)
+	}
+	return rebuildBaseImage(ctx, cfg, newLogger().WithGroup("image"))
+}
+
+func newLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 }
 
 func systemInfo(scaleSetID int) scaleset.SystemInfo {

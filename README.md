@@ -55,6 +55,15 @@ curl -fsSL https://github.com/xtool-org/mac-actions-runner/releases/download/con
 tartscaleset register
 ```
 
+## Updating the base VM
+
+tartscaleset checks for new runner updates every hour, and re-builds in the
+background when needed. To manually force a rebuild:
+
+```bash
+tartscaleset rebuild
+```
+
 ## Configuration
 
 Put custom configuration in `~/.config/tartscaleset/config.env`. See
@@ -82,8 +91,8 @@ version is recorded in `~/.config/tartscaleset`; bumping `baseImageVersion`
 rebuilds an outdated base VM the next time `tartscaleset` starts.
 
 Disposable guests have Ubuntu's automatic apt timers disabled: an unattended
-upgrade can restart the Tart guest agent and terminate its runner. Rebuild the
-base VM to pick up guest package updates. The controller probes each runner and
+upgrade can restart the Tart guest agent and terminate its runner. Use
+`tartscaleset rebuild` to pick up guest package updates. The controller probes each runner and
 replaces its VM if the runner process disappears.
 
 `tartscaleset` starts a GitHub Actions runner scale-set listener backed by Tart. It

@@ -142,7 +142,7 @@ func (s *tartScaler) startRunner(ctx context.Context) (_ string, returnedErr err
 	}()
 
 	s.logger.Info("Creating disposable VM", "runner", name, "base", s.cfg.TartBaseVM)
-	if err := runTart(ctx, s.cfg, "clone", s.cfg.TartBaseVM, name); err != nil {
+	if err := cloneBaseVM(ctx, s.cfg, name); err != nil {
 		return "", err
 	}
 	if err := runTart(ctx, s.cfg, "set", name, "--random-mac"); err != nil {

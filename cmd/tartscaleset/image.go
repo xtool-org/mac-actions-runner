@@ -17,36 +17,124 @@ import (
 
 const baseImageVersion = "3"
 
-func prepareBaseImage(ctx context.Context, cfg config, logger *slog.Logger) (returnedErr error) {
+const (
+	runnerReleaseCheckInterval = time.Hour
+	refreshTimeout             = time.Hour
+)
+
+// prepareBaseImage makes sure a base VM of the current image version exists. It
+// doesn't wait for a newer GitHub runner; refreshBaseImagePeriodically does that
+// in the background.
+func prepareBaseImage(ctx context.Context, cfg config, logger *slog.Logger) error {
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return fmt.Errorf("create state directory: %w", err)
 	}
-
-	versionFile := filepath.Join(cfg.StateDir, cfg.TartBaseVM+".image-version")
-	installedVersion, err := readImageVersion(versionFile)
+	outdated := func() (bool, error) {
+		installed, err := readBaseVersions(ctx, cfg)
+		return !installed.exists || installed.image != baseImageVersion, err
+	}
+	needed, err := outdated()
 	if err != nil {
 		return err
 	}
-	baseExists, err := tartVMExists(ctx, cfg, cfg.TartBaseVM)
-	if err != nil {
-		return err
-	}
-	if baseExists && installedVersion == baseImageVersion {
+	if !needed {
 		logger.Info("Base VM is current", "name", cfg.TartBaseVM, "imageVersion", baseImageVersion)
 		return nil
 	}
+	runnerVersion, err := latestRunnerVersion(ctx, latestRunnerReleaseURL)
+	if err != nil {
+		return err
+	}
+	logger.Info("Base VM is missing or outdated", "name", cfg.TartBaseVM, "imageVersion", baseImageVersion)
+	return buildBaseImage(ctx, cfg, logger, runnerVersion, outdated)
+}
 
-	if baseExists {
-		if installedVersion == "" {
-			logger.Info("Base VM has no image version; rebuilding", "name", cfg.TartBaseVM, "imageVersion", baseImageVersion)
-		} else {
-			logger.Info("Base VM is outdated; rebuilding", "name", cfg.TartBaseVM, "installedVersion", installedVersion, "imageVersion", baseImageVersion)
+// rebuildBaseImage unconditionally replaces the base VM.
+func rebuildBaseImage(ctx context.Context, cfg config, logger *slog.Logger) error {
+	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
+		return fmt.Errorf("create state directory: %w", err)
+	}
+	runnerVersion, err := latestRunnerVersion(ctx, latestRunnerReleaseURL)
+	if err != nil {
+		return err
+	}
+	return buildBaseImage(ctx, cfg, logger, runnerVersion, func() (bool, error) { return true, nil })
+}
+
+// refreshBaseImagePeriodically rebuilds the base VM whenever a new GitHub runner
+// is released. GitHub eventually rejects old runners, and the scale set disables
+// their self-update.
+func refreshBaseImagePeriodically(ctx context.Context, cfg config, logger *slog.Logger) {
+	ticker := time.NewTicker(runnerReleaseCheckInterval)
+	defer ticker.Stop()
+	for {
+		attemptCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		runnerVersion, err := latestRunnerVersion(attemptCtx, latestRunnerReleaseURL)
+		if err == nil {
+			err = refreshBaseImage(attemptCtx, cfg, logger, runnerVersion)
 		}
-	} else {
-		logger.Info("Base VM does not exist; building", "name", cfg.TartBaseVM, "imageVersion", baseImageVersion)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			logger.Error("Failed to refresh base VM; will retry", "retryIn", runnerReleaseCheckInterval, "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func refreshBaseImage(ctx context.Context, cfg config, logger *slog.Logger, runnerVersion string) error {
+	outdated := func() (bool, error) {
+		installed, err := readBaseVersions(ctx, cfg)
+		return !installed.exists || installed.runner != runnerVersion, err
+	}
+	needed, err := outdated()
+	if err != nil || !needed {
+		return err
+	}
+	logger.Info("Base VM has a different GitHub runner than the latest release; refreshing", "name", cfg.TartBaseVM, "latest", runnerVersion)
+	return buildBaseImage(ctx, cfg, logger, runnerVersion, outdated)
+}
+
+// buildBaseImage provisions a new base VM and swaps it in for the old one, which
+// stays usable until then. needed is evaluated once no other build is running, as
+// that build may have already done the job.
+func buildBaseImage(ctx context.Context, cfg config, logger *slog.Logger, runnerVersion string, needed func() (bool, error)) error {
+	buildLock, err := acquireBaseBuildLock(ctx, cfg, func() {
+		logger.Info("Waiting for another base VM build to finish", "name", cfg.TartBaseVM)
+	})
+	if err != nil {
+		return err
+	}
+	defer buildLock.Close()
+	if ok, err := needed(); err != nil {
+		return err
+	} else if !ok {
+		logger.Info("Base VM was already rebuilt", "name", cfg.TartBaseVM)
+		return nil
 	}
 
-	stagingVM := fmt.Sprintf("%s-preparing-%d", cfg.TartBaseVM, os.Getpid())
+	// We hold the build lock, so any existing staging VM was left by a build that
+	// was killed before it could clean up.
+	stagingPrefix := cfg.TartBaseVM + "-preparing-"
+	names, err := tartVMNames(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if strings.HasPrefix(name, stagingPrefix) {
+			logger.Info("Deleting abandoned staging VM", "name", name)
+			// Fails if the VM isn't running, which is the usual case.
+			_ = runTart(ctx, cfg, "stop", name, "--timeout", "10")
+			if err := runTart(ctx, cfg, "delete", name); err != nil {
+				return err
+			}
+		}
+	}
+
+	stagingVM := stagingPrefix + strconv.Itoa(os.Getpid())
 	var vmCommand *exec.Cmd
 	var vmDone <-chan error
 	published := false
@@ -94,9 +182,11 @@ func prepareBaseImage(ctx context.Context, cfg config, logger *slog.Logger) (ret
 		return err
 	}
 
-	logger.Info("Installing GitHub runner, Docker, and Docker Compose", "name", stagingVM)
+	logger.Info("Installing GitHub runner, Docker, and Docker Compose", "name", stagingVM, "runnerVersion", runnerVersion)
 	provisionCommand := newTartCommand(ctx, cfg, "exec", "-i", stagingVM, "/bin/bash", "-s")
-	provisionCommand.Stdin = strings.NewReader(resources.ProvisionGuestScript)
+	provisionCommand.Stdin = strings.NewReader(
+		"RUNNER_VERSION=" + shellQuote(runnerVersion) + "\n" + resources.ProvisionGuestScript,
+	)
 	provisionCommand.Stdout = os.Stdout
 	provisionCommand.Stderr = os.Stderr
 	if err := provisionCommand.Run(); err != nil {
@@ -112,7 +202,27 @@ func prepareBaseImage(ctx context.Context, cfg config, logger *slog.Logger) (ret
 	vmCommand = nil
 	vmDone = nil
 
-	if baseExists {
+	if err := publishBaseVM(ctx, cfg, stagingVM, runnerVersion); err != nil {
+		return err
+	}
+	published = true
+	logger.Info("Base VM is ready", "name", cfg.TartBaseVM, "imageVersion", baseImageVersion, "runnerVersion", runnerVersion)
+	return nil
+}
+
+func publishBaseVM(ctx context.Context, cfg config, stagingVM, runnerVersion string) error {
+	lock, err := acquireBaseVMLock(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	// Being interrupted between the delete and the rename would leave no base VM.
+	ctx = context.WithoutCancel(ctx)
+	exists, err := tartVMExists(ctx, cfg, cfg.TartBaseVM)
+	if err != nil {
+		return err
+	}
+	if exists {
 		if err := runTart(ctx, cfg, "delete", cfg.TartBaseVM); err != nil {
 			return err
 		}
@@ -120,21 +230,61 @@ func prepareBaseImage(ctx context.Context, cfg config, logger *slog.Logger) (ret
 	if err := runTart(ctx, cfg, "rename", stagingVM, cfg.TartBaseVM); err != nil {
 		return err
 	}
-	if err := os.WriteFile(versionFile, []byte(baseImageVersion+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(imageVersionFile(cfg), []byte(baseImageVersion+"\n"), 0o600); err != nil {
 		return fmt.Errorf("record base image version: %w", err)
 	}
-	published = true
-	logger.Info("Base VM is ready", "name", cfg.TartBaseVM, "imageVersion", baseImageVersion)
+	if err := os.WriteFile(runnerVersionFile(cfg), []byte(runnerVersion+"\n"), 0o600); err != nil {
+		return fmt.Errorf("record base runner version: %w", err)
+	}
 	return nil
 }
 
-func readImageVersion(path string) (string, error) {
+func cloneBaseVM(ctx context.Context, cfg config, name string) error {
+	lock, err := acquireBaseVMLock(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return runTart(ctx, cfg, "clone", cfg.TartBaseVM, name)
+}
+
+type baseVersions struct {
+	exists bool
+	image  string
+	runner string // empty if the base VM predates runner version tracking
+}
+
+func readBaseVersions(ctx context.Context, cfg config) (versions baseVersions, err error) {
+	lock, err := acquireBaseVMLock(ctx, cfg)
+	if err != nil {
+		return versions, err
+	}
+	defer lock.Close()
+	if versions.exists, err = tartVMExists(ctx, cfg, cfg.TartBaseVM); err != nil {
+		return versions, err
+	}
+	if versions.image, err = readVersion(imageVersionFile(cfg)); err != nil {
+		return versions, err
+	}
+	versions.runner, err = readVersion(runnerVersionFile(cfg))
+	return versions, err
+}
+
+func imageVersionFile(cfg config) string {
+	return filepath.Join(cfg.StateDir, cfg.TartBaseVM+".image-version")
+}
+
+func runnerVersionFile(cfg config) string {
+	return filepath.Join(cfg.StateDir, cfg.TartBaseVM+".runner-version")
+}
+
+func readVersion(path string) (string, error) {
 	contents, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("read base image version: %w", err)
+		return "", fmt.Errorf("read base VM version: %w", err)
 	}
 	return strings.TrimSpace(string(contents)), nil
 }

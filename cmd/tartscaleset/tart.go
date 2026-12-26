@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -22,18 +23,18 @@ func runTart(ctx context.Context, cfg config, args ...string) error {
 	return nil
 }
 
-func tartVMExists(ctx context.Context, cfg config, name string) (bool, error) {
+func tartVMNames(ctx context.Context, cfg config) ([]string, error) {
 	command := newTartCommand(ctx, cfg, "list", "--source", "local", "--quiet")
 	output, err := command.Output()
 	if err != nil {
-		return false, fmt.Errorf("list Tart VMs: %w", err)
+		return nil, fmt.Errorf("list Tart VMs: %w", err)
 	}
-	for vmName := range strings.Lines(string(output)) {
-		if strings.TrimSpace(vmName) == name {
-			return true, nil
-		}
-	}
-	return false, nil
+	return trimStrings(strings.Split(string(output), "\n")), nil
+}
+
+func tartVMExists(ctx context.Context, cfg config, name string) (bool, error) {
+	names, err := tartVMNames(ctx, cfg)
+	return slices.Contains(names, name), err
 }
 
 func waitForTartGuest(ctx context.Context, cfg config, name string) error {

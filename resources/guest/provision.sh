@@ -2,6 +2,9 @@
 
 set -euo pipefail
 
+: "${RUNNER_VERSION:?RUNNER_VERSION is required}"
+runner_version="${RUNNER_VERSION}"
+
 if [[ "$(id -u)" -eq 0 ]]; then
   sudo_command=()
 else
@@ -29,8 +32,7 @@ docker compose version
 
 release_json="$(curl -fsSL \
   -H 'Accept: application/vnd.github+json' \
-  https://api.github.com/repos/actions/runner/releases/latest)"
-runner_version="$(jq -er '.tag_name | ltrimstr("v")' <<<"${release_json}")"
+  "https://api.github.com/repos/actions/runner/releases/tags/v${runner_version}")"
 
 runner_archive_name="actions-runner-linux-arm64-${runner_version}.tar.gz"
 runner_archive="/tmp/${runner_archive_name}"

@@ -12,7 +12,12 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 )
 
-const githubAPIVersion = "2022-11-28"
+const (
+	githubAPIVersion = "2022-11-28"
+
+	// The runner always comes from github.com, regardless of GITHUB_API_URL.
+	latestRunnerReleaseURL = "https://api.github.com/repos/actions/runner/releases/latest"
+)
 
 func discoverInstallationID(ctx context.Context, cfg config, privateKey []byte) (int64, error) {
 	token, err := githubAppJWT(cfg.AppID, privateKey)
@@ -54,6 +59,39 @@ func discoverInstallationID(ctx context.Context, cfg config, privateKey []byte) 
 		return 0, fmt.Errorf("GitHub did not return an installation ID for %s", cfg.OrgName)
 	}
 	return installation.ID, nil
+}
+
+// latestRunnerVersion returns the version of the newest actions/runner release.
+func latestRunnerVersion(ctx context.Context, endpoint string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("create runner release request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
+	req.Header.Set("User-Agent", "xtool-tart-scale-set")
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("find latest runner release: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("find latest runner release: GitHub returned %s", resp.Status)
+	}
+
+	var release struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
+		return "", fmt.Errorf("decode latest runner release: %w", err)
+	}
+	version := strings.TrimPrefix(release.TagName, "v")
+	if version == "" {
+		return "", fmt.Errorf("latest runner release has no tag")
+	}
+	return version, nil
 }
 
 func githubAppJWT(appID string, privateKey []byte) (string, error) {
