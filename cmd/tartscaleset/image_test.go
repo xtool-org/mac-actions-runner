@@ -91,6 +91,10 @@ func (h fakeTartHost) requireVMs(t *testing.T, want ...string) {
 	}
 }
 
+func freeSlot(context.Context) (func(), error) {
+	return func() {}, nil
+}
+
 func TestRefreshBaseImageRebuildsForNewRunner(t *testing.T) {
 	host := newFakeTartHost(t)
 	host.write(t, "vms/base", "old")
@@ -99,7 +103,7 @@ func TestRefreshBaseImageRebuildsForNewRunner(t *testing.T) {
 	host.write(t, "state/base.image-version", baseImageVersion+"\n")
 	host.write(t, "state/base.runner-version", "1.0.0\n")
 
-	if err := refreshBaseImage(t.Context(), host.cfg, slog.New(slog.DiscardHandler), "1.1.0"); err != nil {
+	if err := refreshBaseImage(t.Context(), host.cfg, slog.New(slog.DiscardHandler), "1.1.0", freeSlot); err != nil {
 		t.Fatal(err)
 	}
 	host.requireVMs(t, "base", "unrelated")
@@ -120,7 +124,7 @@ func TestRefreshBaseImageSkipsCurrentRunner(t *testing.T) {
 	host.write(t, "vms/base", "old")
 	host.write(t, "state/base.runner-version", "1.1.0\n")
 
-	if err := refreshBaseImage(t.Context(), host.cfg, slog.New(slog.DiscardHandler), "1.1.0"); err != nil {
+	if err := refreshBaseImage(t.Context(), host.cfg, slog.New(slog.DiscardHandler), "1.1.0", freeSlot); err != nil {
 		t.Fatal(err)
 	}
 	if got := host.read(t, "vms/base"); got != "old" {
@@ -134,7 +138,7 @@ func TestFailedRefreshKeepsBaseVM(t *testing.T) {
 	host.write(t, "state/base.runner-version", "1.0.0\n")
 	t.Setenv("FAKE_TART_FAIL_PROVISION", "1")
 
-	if err := refreshBaseImage(t.Context(), host.cfg, slog.New(slog.DiscardHandler), "1.1.0"); err == nil {
+	if err := refreshBaseImage(t.Context(), host.cfg, slog.New(slog.DiscardHandler), "1.1.0", freeSlot); err == nil {
 		t.Fatal("failed provisioning was not reported")
 	}
 	host.requireVMs(t, "base")
@@ -157,7 +161,7 @@ func TestBuildBaseImageRechecksAfterWaiting(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- refreshBaseImage(t.Context(), host.cfg, slog.New(slog.DiscardHandler), "1.1.0")
+		done <- refreshBaseImage(t.Context(), host.cfg, slog.New(slog.DiscardHandler), "1.1.0", freeSlot)
 	}()
 	select {
 	case err := <-done:

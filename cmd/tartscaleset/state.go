@@ -30,6 +30,18 @@ func (s *runnerState) has(name string) bool {
 	return ok
 }
 
+func (s *runnerState) idle() []*runnerVM {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var runners []*runnerVM
+	for _, runner := range s.runners {
+		if !runner.busy {
+			runners = append(runners, runner)
+		}
+	}
+	return runners
+}
+
 func (s *runnerState) markBusy(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/actions/scaleset"
 )
 
 func TestConfigureVMOutput(t *testing.T) {
@@ -84,5 +88,81 @@ func TestRunnerHealth(t *testing.T) {
 	}
 	if !health.observe(false, errors.New("temporary RPC failure")) {
 		t.Fatal("runner not declared unhealthy after twelve probe errors")
+	}
+}
+
+// newSlotTestScaler returns a scaler with room for two runners, whose GitHub
+// registrations can be removed unless listed in running.
+func newSlotTestScaler(t *testing.T, running map[int64]bool, runners ...*runnerVM) *tartScaler {
+	t.Helper()
+	host := newFakeTartHost(t)
+	host.cfg.MaxRunners = 2
+	scaler := &tartScaler{
+		ctx:     t.Context(),
+		cfg:     host.cfg,
+		runners: newRunnerState(),
+		logger:  slog.New(slog.DiscardHandler),
+		deregister: func(_ context.Context, id int64) error {
+			if running[id] {
+				return scaleset.JobStillRunningError
+			}
+			return nil
+		},
+	}
+	for _, runner := range runners {
+		scaler.runners.add(runner)
+	}
+	return scaler
+}
+
+func TestReserveSlotUsesSpareCapacity(t *testing.T) {
+	scaler := newSlotTestScaler(t, nil, &runnerVM{name: "a", id: 1})
+	release, err := scaler.reserveSlot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !scaler.runners.has("a") {
+		t.Fatal("idle runner was removed despite a spare slot")
+	}
+	// Starting another runner would fail, as there is no base VM to clone.
+	if count, err := scaler.HandleDesiredRunnerCount(t.Context(), 2); count != 1 || err != nil {
+		t.Fatalf("scaled into the reserved slot: count=%d, err=%v", count, err)
+	}
+	scaler.desiredCount = 0
+	release()
+	if scaler.runnerLimitLocked() != 2 {
+		t.Fatal("slot was not released")
+	}
+}
+
+func TestReserveSlotRemovesOnlyIdleRunners(t *testing.T) {
+	// GitHub has started a job on b, but we haven't been told yet.
+	scaler := newSlotTestScaler(t, map[int64]bool{2: true}, &runnerVM{name: "a", id: 1}, &runnerVM{name: "b", id: 2})
+	if _, err := scaler.reserveSlot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if scaler.runners.has("a") || !scaler.runners.has("b") {
+		t.Fatal("reserving a slot should remove the idle runner and keep the running one")
+	}
+}
+
+func TestReserveSlotWaitsForBusyRunners(t *testing.T) {
+	scaler := newSlotTestScaler(t, nil, &runnerVM{name: "a", id: 1, busy: true}, &runnerVM{name: "b", id: 2, busy: true})
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := scaler.reserveSlot(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("reserveSlot() = %v, want deadline exceeded", err)
+	}
+	if scaler.runners.count() != 2 || scaler.slotReserved {
+		t.Fatal("giving up on a slot should keep busy runners and release the reservation")
+	}
+
+	scaler.slotReserved = true
+	scaler.desiredCount = 2
+	if err := scaler.replaceRunner("a"); err != nil {
+		t.Fatalf("finished runner was replaced while its slot was reserved: %v", err)
+	}
+	if !scaler.vacateSlot(t.Context()) {
+		t.Fatal("slot is not free after a runner finished")
 	}
 }

@@ -26,15 +26,18 @@ type tartScaler struct {
 	cfg            config
 	scaleMu        sync.Mutex
 	desiredCount   int
+	slotReserved   bool // guarded by scaleMu; see reserveSlot
 	runners        runnerState
 	scaleSetID     int
 	scalesetClient *scaleset.Client
+	deregister     func(ctx context.Context, runnerID int64) error
 	runnerScript   string
 	logger         *slog.Logger
 }
 
 type runnerVM struct {
 	name          string
+	id            int64
 	busy          bool
 	vmCommand     *exec.Cmd
 	vmDone        <-chan error
@@ -52,6 +55,7 @@ func newTartScaler(ctx context.Context, cfg config, client *scaleset.Client, sca
 		runners:        newRunnerState(),
 		scaleSetID:     scaleSetID,
 		scalesetClient: client,
+		deregister:     client.RemoveRunner,
 		runnerScript:   resources.RunRunnerScript,
 		logger:         logger,
 	}
@@ -90,7 +94,7 @@ func (s *tartScaler) HandleDesiredRunnerCount(ctx context.Context, count int) (i
 
 func (s *tartScaler) scaleUpLocked(ctx context.Context) (int, error) {
 	currentCount := s.runners.count()
-	targetCount := min(s.cfg.MaxRunners, s.cfg.MinRunners+s.desiredCount)
+	targetCount := min(s.runnerLimitLocked(), s.cfg.MinRunners+s.desiredCount)
 	if targetCount <= currentCount {
 		return currentCount, nil
 	}
@@ -102,6 +106,73 @@ func (s *tartScaler) scaleUpLocked(ctx context.Context) (int, error) {
 		}
 	}
 	return s.runners.count(), nil
+}
+
+func (s *tartScaler) runnerLimitLocked() int {
+	if s.slotReserved {
+		return max(0, s.cfg.MaxRunners-1)
+	}
+	return s.cfg.MaxRunners
+}
+
+// reserveSlot takes one of the MaxRunners slots for a VM that isn't a runner,
+// waiting for a job to finish if they are all busy. Calling release gives it back.
+func (s *tartScaler) reserveSlot(ctx context.Context) (release func(), err error) {
+	s.scaleMu.Lock()
+	s.slotReserved = true // Keeps finished runners from being replaced.
+	s.scaleMu.Unlock()
+	release = func() {
+		s.scaleMu.Lock()
+		defer s.scaleMu.Unlock()
+		s.slotReserved = false
+		if s.ctx.Err() != nil {
+			return
+		}
+		if _, err := s.scaleUpLocked(s.ctx); err != nil && s.ctx.Err() == nil {
+			s.logger.Error("Failed to scale up after releasing a VM slot", "error", err)
+		}
+	}
+
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for waiting := false; !s.vacateSlot(ctx); waiting = true {
+		if !waiting {
+			s.logger.Info("Waiting for a runner to finish to free up a VM slot", "maxRunners", s.cfg.MaxRunners)
+		}
+		select {
+		case <-ctx.Done():
+			release()
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+	return release, nil
+}
+
+// vacateSlot reports whether the reserved slot is free, removing an idle runner
+// if that's what it takes.
+func (s *tartScaler) vacateSlot(ctx context.Context) bool {
+	s.scaleMu.Lock()
+	defer s.scaleMu.Unlock()
+	for _, runner := range s.runners.idle() {
+		if s.runners.count() <= s.runnerLimitLocked() {
+			break
+		}
+		// We may not have heard about a job that just started, but GitHub refuses to
+		// remove a runner that has one. Once removed, it can't be given a job.
+		if err := s.deregister(ctx, runner.id); err != nil {
+			if !errors.Is(err, scaleset.JobStillRunningError) {
+				s.logger.Warn("Failed to deregister idle runner", "runner", runner.name, "error", err)
+			}
+			continue
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		if err := s.removeRunner(cleanupCtx, runner.name); err != nil {
+			s.logger.Error("Failed to remove idle runner", "runner", runner.name, "error", err)
+		}
+		cancel()
+	}
+	return s.runners.count() <= s.runnerLimitLocked()
 }
 
 func (s *tartScaler) HandleJobStarted(_ context.Context, job *scaleset.JobStarted) error {
@@ -173,6 +244,9 @@ func (s *tartScaler) startRunner(ctx context.Context) (_ string, returnedErr err
 	)
 	if err != nil {
 		return "", fmt.Errorf("generate JIT runner config: %w", err)
+	}
+	if jit.Runner != nil {
+		runner.id = int64(jit.Runner.ID)
 	}
 
 	runner.runnerCommand = newTartCommand(context.Background(), s.cfg, "exec", "-i", name, "/bin/bash", "-s")

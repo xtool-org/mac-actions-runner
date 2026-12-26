@@ -147,7 +147,7 @@ func run(ctx context.Context) error {
 	refreshCtx, stopRefresh := context.WithCancel(ctx)
 	defer stopRefresh()
 	refresh.Go(func() {
-		refreshBaseImagePeriodically(refreshCtx, cfg, logger.WithGroup("image"))
+		refreshBaseImagePeriodically(refreshCtx, cfg, logger.WithGroup("image"), scaler.reserveSlot)
 	})
 
 	scaleSetListener, err := listener.New(sessionClient, listener.Config{

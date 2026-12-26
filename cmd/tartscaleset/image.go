@@ -64,16 +64,16 @@ func rebuildBaseImage(ctx context.Context, cfg config, logger *slog.Logger) erro
 // refreshBaseImagePeriodically rebuilds the base VM whenever a new GitHub runner
 // is released. GitHub eventually rejects old runners, and the scale set disables
 // their self-update.
-func refreshBaseImagePeriodically(ctx context.Context, cfg config, logger *slog.Logger) {
+//
+// The build VM occupies a runner slot, obtained from reserveSlot.
+func refreshBaseImagePeriodically(ctx context.Context, cfg config, logger *slog.Logger, reserveSlot reserveSlotFunc) {
 	ticker := time.NewTicker(runnerReleaseCheckInterval)
 	defer ticker.Stop()
 	for {
-		attemptCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
-		runnerVersion, err := latestRunnerVersion(attemptCtx, latestRunnerReleaseURL)
+		runnerVersion, err := latestRunnerVersion(ctx, latestRunnerReleaseURL)
 		if err == nil {
-			err = refreshBaseImage(attemptCtx, cfg, logger, runnerVersion)
+			err = refreshBaseImage(ctx, cfg, logger, runnerVersion, reserveSlot)
 		}
-		cancel()
 		if err != nil && ctx.Err() == nil {
 			logger.Error("Failed to refresh base VM; will retry", "retryIn", runnerReleaseCheckInterval, "error", err)
 		}
@@ -85,7 +85,9 @@ func refreshBaseImagePeriodically(ctx context.Context, cfg config, logger *slog.
 	}
 }
 
-func refreshBaseImage(ctx context.Context, cfg config, logger *slog.Logger, runnerVersion string) error {
+type reserveSlotFunc func(ctx context.Context) (release func(), err error)
+
+func refreshBaseImage(ctx context.Context, cfg config, logger *slog.Logger, runnerVersion string, reserveSlot reserveSlotFunc) error {
 	outdated := func() (bool, error) {
 		installed, err := readBaseVersions(ctx, cfg)
 		return !installed.exists || installed.runner != runnerVersion, err
@@ -95,6 +97,13 @@ func refreshBaseImage(ctx context.Context, cfg config, logger *slog.Logger, runn
 		return err
 	}
 	logger.Info("Base VM has a different GitHub runner than the latest release; refreshing", "name", cfg.TartBaseVM, "latest", runnerVersion)
+	release, err := reserveSlot(ctx)
+	if err != nil {
+		return fmt.Errorf("reserve a VM slot: %w", err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
 	return buildBaseImage(ctx, cfg, logger, runnerVersion, outdated)
 }
 
