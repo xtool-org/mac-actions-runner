@@ -58,7 +58,7 @@ tartscaleset register
 ## Configuration
 
 Put custom configuration in `~/.config/tartscaleset/config.env`. See
-[cmd/tartscaleset/config.go](/cmd/tartscaleset/config.go) for the list
+[config.go](/cmd/tartscaleset/config.go) for the list
 of configuration options.
 
 ```dotenv
