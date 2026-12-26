@@ -184,6 +184,20 @@ func TestBuildBaseImageRechecksAfterWaiting(t *testing.T) {
 	}
 }
 
+func TestCloneBaseVMAppliesResources(t *testing.T) {
+	host := newFakeTartHost(t)
+	host.write(t, "vms/base", "old")
+	host.cfg.TartCPU, host.cfg.TartMemoryMB = 3, 6144
+
+	if err := cloneBaseVM(t.Context(), host.cfg, "runner"); err != nil {
+		t.Fatal(err)
+	}
+	want := "clone base runner\nset runner --random-mac --cpu 3 --memory 6144\n"
+	if got := host.read(t, "calls"); got != want {
+		t.Fatalf("tart calls = %q, want %q", got, want)
+	}
+}
+
 func TestCloneBaseVMWaitsForSwap(t *testing.T) {
 	host := newFakeTartHost(t)
 	host.write(t, "vms/base", "old")

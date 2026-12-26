@@ -216,9 +216,6 @@ func (s *tartScaler) startRunner(ctx context.Context) (_ string, returnedErr err
 	if err := cloneBaseVM(ctx, s.cfg, name); err != nil {
 		return "", err
 	}
-	if err := runTart(ctx, s.cfg, "set", name, "--random-mac"); err != nil {
-		return "", err
-	}
 
 	vmArgs := tartRunArguments(s.cfg, name)
 	runner.vmCommand = newTartCommand(context.Background(), s.cfg, vmArgs...)

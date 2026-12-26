@@ -75,6 +75,9 @@ RUNNER_MAX_COUNT=4
 TART_MEMORY_MB=4096
 ```
 
+Run `tartscaleset register` to apply changes. `TART_DISK_GB` additionally needs a
+`tartscaleset rebuild`.
+
 When running in the foreground, `tartscaleset` also respects configuration
 from the process environment.
 

@@ -15,7 +15,7 @@ import (
 	resources "github.com/xtool-org/xtool-runner"
 )
 
-const baseImageVersion = "3"
+const baseImageVersion = "4"
 
 const (
 	runnerReleaseCheckInterval = time.Hour
@@ -248,13 +248,26 @@ func publishBaseVM(ctx context.Context, cfg config, stagingVM, runnerVersion str
 	return nil
 }
 
+// cloneBaseVM creates a runner VM. It applies the configured CPU and memory, as the
+// base VM may have been built with different settings.
 func cloneBaseVM(ctx context.Context, cfg config, name string) error {
 	lock, err := acquireBaseVMLock(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	return runTart(ctx, cfg, "clone", cfg.TartBaseVM, name)
+	if err := runTart(ctx, cfg, "clone", cfg.TartBaseVM, name); err != nil {
+		return err
+	}
+	return runTart(
+		ctx,
+		cfg,
+		"set",
+		name,
+		"--random-mac",
+		"--cpu", strconv.Itoa(cfg.TartCPU),
+		"--memory", strconv.Itoa(cfg.TartMemoryMB),
+	)
 }
 
 type baseVersions struct {
